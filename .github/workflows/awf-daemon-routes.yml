@@ -155,8 +155,12 @@ jobs:
             -nic "user,model=virtio-net-pci,restrict=on,${forwards},guestfwd=tcp:10.0.2.100:3128-cmd:socat - TCP:172.30.0.10:3128" \
             -display none -serial file:serial.log -monitor none -daemonize
           timeout 300 bash -c 'until grep -q GUEST_DOCKER_READY serial.log; do sleep 3; done'
-          grep GUEST_DOCKER_READY serial.log
-          curl -sf http://172.17.0.1:12375/_ping
+          grep -A0 -B12 GUEST_DOCKER_READY serial.log
+          if ! timeout 120 bash -c 'until curl -sf -m 5 http://172.17.0.1:12375/_ping; do sleep 5; done'; then
+            curl -v -m 10 http://172.17.0.1:12375/_ping || true
+            ss -ltnp | grep -E ':12375|:4000' || true
+            exit 1
+          fi
           echo
       - id: awf
         uses: github/gh-aw-firewall@3381f70dbeb470e488e07b02e2672bafbbef0dd0 # v0.29.25

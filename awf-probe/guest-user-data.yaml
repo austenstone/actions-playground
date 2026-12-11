@@ -25,6 +25,9 @@ write_files:
         --data-root=/var/lib/guest-docker > /var/log/guest-docker.log 2>&1 &
       timeout 90 bash -c 'until docker info >/dev/null 2>&1; do sleep 1; done'
       docker load --input /mnt/fixture/images.tar
+      ip -4 -br addr
+      ip route
+      ss -ltn | grep -E ':2375|State'
       echo "GUEST_DOCKER_READY $(docker version --format '{{.Server.Version}}')"
 runcmd:
   - [bash, /usr/local/sbin/start-guest-docker]
