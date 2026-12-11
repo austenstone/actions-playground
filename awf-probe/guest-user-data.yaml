@@ -8,7 +8,9 @@ write_files:
           "http-proxy": "http://10.0.2.100:3128",
           "https-proxy": "http://10.0.2.100:3128",
           "no-proxy": "localhost,127.0.0.1"
-        }
+        },
+        "bip": "10.123.0.1/24",
+        "default-address-pools": [{"base": "10.124.0.0/16", "size": 24}]
       }
   - path: /usr/local/sbin/start-guest-docker
     permissions: '0755'
@@ -17,6 +19,8 @@ write_files:
       set -euo pipefail
       exec > /dev/ttyS0 2>&1
       sysctl -w net.ipv4.ip_local_port_range="40000 40019"
+      # slirp presents hostfwd clients with their real host-side source IP; restrict=on still drops guest-initiated egress.
+      ip route replace default via 10.0.2.2 dev ens3
       mkdir -p /mnt/fixture
       mount -o ro LABEL=cidata /mnt/fixture
       tar --extract --gzip --file /mnt/fixture/docker.tgz \
@@ -28,11 +32,7 @@ write_files:
       ip -4 -br addr
       ip route
       ss -ltn | grep -E ':2375|State'
-      nohup python3 -m http.server 12376 --bind 0.0.0.0 >/dev/null 2>&1 &
-      sleep 1
-      echo "guest local ping: $(curl -sS -m 5 http://10.0.2.15:2375/_ping 2>&1)"
-      echo "guest local http.server: $(curl -sS -m 5 -o /dev/null -w '%{http_code}' http://10.0.2.15:12376/ 2>&1)"
-      iptables -S INPUT 2>&1 | head -5
+      echo "guest direct egress (expect failure): $(curl -sS -m 5 -o /dev/null -w '%{http_code}' http://93.184.215.14/ 2>&1)"
       echo "GUEST_DOCKER_READY $(docker version --format '{{.Server.Version}}')"
 runcmd:
   - [bash, /usr/local/sbin/start-guest-docker]

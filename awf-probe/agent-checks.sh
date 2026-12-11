@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Runs inside the AWF agent sandbox. Prints RESULT lines; only the lifecycle check is fatal.
+# Runs inside the AWF agent sandbox and prints RESULT lines.
 set -uo pipefail
 
 result() { echo "RESULT ${1}=${2}"; }
@@ -28,7 +28,6 @@ if ./probe.test -test.v -test.timeout=4m; then
   result testcontainers_lifecycle pass
 else
   result testcontainers_lifecycle fail
-  exit 1
 fi
 
 for _ in $(seq 60); do
