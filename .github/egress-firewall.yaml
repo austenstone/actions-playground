@@ -5,6 +5,7 @@ allow:
   - objects.githubusercontent.com
   - tuf-repo.github.com
   - tuf-repo-cdn.sigstore.dev
+  - tmaproduction.blob.core.windows.net
   - ghcr.io
   - pkg-containers.githubusercontent.com
   - registry-1.docker.io

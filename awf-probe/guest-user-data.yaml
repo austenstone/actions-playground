@@ -28,6 +28,11 @@ write_files:
       ip -4 -br addr
       ip route
       ss -ltn | grep -E ':2375|State'
+      nohup python3 -m http.server 12376 --bind 0.0.0.0 >/dev/null 2>&1 &
+      sleep 1
+      echo "guest local ping: $(curl -sS -m 5 http://10.0.2.15:2375/_ping 2>&1)"
+      echo "guest local http.server: $(curl -sS -m 5 -o /dev/null -w '%{http_code}' http://10.0.2.15:12376/ 2>&1)"
+      iptables -S INPUT 2>&1 | head -5
       echo "GUEST_DOCKER_READY $(docker version --format '{{.Server.Version}}')"
 runcmd:
   - [bash, /usr/local/sbin/start-guest-docker]

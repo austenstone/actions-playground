@@ -146,7 +146,7 @@ jobs:
         working-directory: ${{ runner.temp }}
         run: |
           set -euo pipefail
-          forwards="hostfwd=tcp:172.17.0.1:12375-:2375"
+          forwards="hostfwd=tcp:172.17.0.1:12375-:2375,hostfwd=tcp:172.17.0.1:12376-:12376"
           for port in $(seq 40000 40019); do
             forwards+=",hostfwd=tcp:172.17.0.1:${port}-:${port}"
           done
@@ -155,9 +155,11 @@ jobs:
             -nic "user,model=virtio-net-pci,restrict=on,${forwards},guestfwd=tcp:10.0.2.100:3128-cmd:socat - TCP:172.30.0.10:3128" \
             -display none -serial file:serial.log -monitor none -daemonize
           timeout 300 bash -c 'until grep -q GUEST_DOCKER_READY serial.log; do sleep 3; done'
-          grep -A0 -B12 GUEST_DOCKER_READY serial.log
+          grep -B16 GUEST_DOCKER_READY serial.log
           if ! timeout 120 bash -c 'until curl -sf -m 5 http://172.17.0.1:12375/_ping; do sleep 5; done'; then
             curl -v -m 10 http://172.17.0.1:12375/_ping || true
+            echo "host to guest http.server: $(curl -sS -m 10 -o /dev/null -w '%{http_code}' http://172.17.0.1:12376/ 2>&1)"
+            grep -E 'guest local|^-P|^-A' serial.log || true
             ss -ltnp | grep -E ':12375|:4000' || true
             exit 1
           fi
