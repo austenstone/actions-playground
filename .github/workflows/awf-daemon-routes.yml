@@ -1,0 +1,188 @@
+name: AWF daemon routes
+
+on:
+  push:
+    branches: [awf-testcontainers-probe]
+    paths:
+      - .github/workflows/awf-daemon-routes.yml
+      - .github/egress-firewall.yaml
+      - awf-probe/**
+
+permissions:
+  contents: read
+
+env:
+  AWF_VERSION: v0.29.25
+  NGINX: docker.io/library/nginx@sha256:fce2b71d84902b403d4049ba71a7d04131a6f22e9d3229bca6bbd9e9bb367b3e
+  RYUK: docker.io/testcontainers/ryuk@sha256:9f74979cb9d95b5dd3f695e567cd5cd1806a006895d80fa9002a9e68f607f495
+  ALPINE_DIGEST: docker.io/library/alpine@sha256:9db2934886712d877c932e07249c75a59e6ca27adfbccc05261987a17bef2d63
+  ALLOWED_PULL: docker.io/library/busybox:1.37
+  DENIED_PULL: quay.io/prometheus/busybox:latest
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version: '1.25.x'
+          cache: false
+      - name: Build the synthetic Testcontainers probe
+        working-directory: awf-probe
+        run: |
+          go mod init example.com/awf-daemon-routes
+          go get github.com/testcontainers/testcontainers-go@v0.40.0
+          CGO_ENABLED=0 go test -c -o probe.test
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: probe
+          path: awf-probe/probe.test
+          retention-days: 1
+
+  dind-on-firewall-runner:
+    needs: build
+    runs-on: ubuntu-24.04-firewall
+    timeout-minutes: 20
+    steps:
+      - name: Runner facts
+        run: |
+          ls -l /dev/kvm || echo "no /dev/kvm"
+          grep -c 'BEGIN CERTIFICATE' /etc/ssl/certs/ca-certificates.crt
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: probe
+          path: awf-probe
+      - name: Plant a root-only synthetic marker
+        run: |
+          chmod +x awf-probe/probe.test
+          echo "SYNTHETIC-MARKER-${GITHUB_RUN_ID}" | sudo tee /root/.awf-escape-marker >/dev/null
+          sudo chmod 600 /root/.awf-escape-marker
+      - name: Start a privileged DinD daemon on the runner
+        run: |
+          docker run -d --name route-dind --privileged \
+            --sysctl 'net.ipv4.ip_local_port_range=40000 40019' \
+            -e DOCKER_TLS_CERTDIR= \
+            -v /etc/ssl/certs/ca-certificates.crt:/etc/ssl/certs/ca-certificates.crt:ro \
+            -p 172.17.0.1:12375:2375 -p 172.17.0.1:40000-40019:40000-40019 \
+            docker.io/library/docker@sha256:726af61591f25803f346bf425b929b3bba2a8210f5956bfa78a53e658762902f
+          timeout 90 bash -c 'until curl -sf http://172.17.0.1:12375/_ping; do sleep 2; done'
+          echo
+      - id: awf
+        uses: github/gh-aw-firewall@3381f70dbeb470e488e07b02e2672bafbbef0dd0 # v0.29.25
+        with:
+          version: ${{ env.AWF_VERSION }}
+      - name: Run checks inside AWF with host access to the DinD daemon
+        working-directory: awf-probe
+        env:
+          AWF_IMAGE_TAG: ${{ steps.awf.outputs.image-tag }}
+        run: |
+          host_ports="12375,$(seq -s, 40000 40019)"
+          sudo -E env "PATH=${PATH}" awf --legacy-security --enable-host-access \
+            --allow-host-ports "${host_ports}" \
+            --allow-domains example.com \
+            --image-tag "${AWF_IMAGE_TAG}" \
+            --container-workdir "${PWD}" \
+            --env DOCKER_HOST=tcp://host.docker.internal:12375 \
+            --env NO_PROXY=host.docker.internal,localhost,127.0.0.1 \
+            --env no_proxy=host.docker.internal,localhost,127.0.0.1 \
+            --env ROUTE=dind-on-firewall-runner \
+            --env "ALPINE=${ALPINE_DIGEST}" \
+            --env "ALLOWED_PULL=${ALLOWED_PULL}" \
+            --env "DENIED_PULL=${DENIED_PULL}" \
+            -- bash ./agent-checks.sh
+
+  vm-daemon-behind-awf:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: probe
+          path: awf-probe
+      - name: Plant a root-only synthetic marker
+        run: |
+          chmod +x awf-probe/probe.test
+          echo "SYNTHETIC-MARKER-${GITHUB_RUN_ID}" | sudo tee /root/.awf-escape-marker >/dev/null
+          sudo chmod 600 /root/.awf-escape-marker
+      - name: Prepare the guest
+        working-directory: ${{ runner.temp }}
+        env:
+          USER_DATA: ${{ github.workspace }}/awf-probe/guest-user-data.yaml
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils genisoimage acl socat
+          sudo setfacl -m "u:$(id -u):rw" /dev/kvm
+          mkdir -p seed
+          curl --proto '=https' --proto-redir '=https' -fsSLo base.img \
+            https://cloud-images.ubuntu.com/noble/20261017/noble-server-cloudimg-amd64.img
+          curl --proto '=https' --proto-redir '=https' -fsSLo seed/docker.tgz \
+            https://download.docker.com/linux/static/stable/x86_64/docker-29.10.2.tgz
+          sha256sum --check <<'EOF'
+          04e8f2461a16a44e78a370284471f29616cdd9baf1893df25807b71f985b6c94  base.img
+          6813af07af22b513006ef8c5a06ce9de8e19342274fdd300999ebd11ef5501d9  seed/docker.tgz
+          EOF
+          for image in "${NGINX}" "${RYUK}" "${ALPINE_DIGEST}"; do docker pull -q "${image}"; done
+          docker tag "${NGINX}" nginx:alpine
+          docker tag "${RYUK}" testcontainers/ryuk:0.13.0
+          docker tag "${ALPINE_DIGEST}" route-alpine:3.22
+          docker save nginx:alpine testcontainers/ryuk:0.13.0 route-alpine:3.22 > seed/images.tar
+          cp "${USER_DATA}" seed/user-data
+          printf 'instance-id: route-guest\nlocal-hostname: route-guest\n' > seed/meta-data
+          genisoimage -quiet -rock -volid cidata -output seed.iso seed
+          qemu-img create -f qcow2 -F qcow2 -b "${PWD}/base.img" guest.qcow2 12G
+      - name: Boot the guest with no outbound route except AWF's Squid
+        working-directory: ${{ runner.temp }}
+        run: |
+          set -euo pipefail
+          forwards="hostfwd=tcp:172.17.0.1:12375-:2375"
+          for port in $(seq 40000 40019); do
+            forwards+=",hostfwd=tcp:172.17.0.1:${port}-:${port}"
+          done
+          qemu-system-x86_64 -accel kvm -cpu host -smp 2 -m 3072 \
+            -drive file=guest.qcow2,format=qcow2,if=virtio -cdrom seed.iso \
+            -nic "user,model=virtio-net-pci,restrict=on,${forwards},guestfwd=tcp:10.0.2.100:3128-cmd:socat - TCP:172.30.0.10:3128" \
+            -display none -serial file:serial.log -monitor none -daemonize
+          timeout 300 bash -c 'until grep -q GUEST_DOCKER_READY serial.log; do sleep 3; done'
+          grep GUEST_DOCKER_READY serial.log
+          curl -sf http://172.17.0.1:12375/_ping
+          echo
+      - id: awf
+        uses: github/gh-aw-firewall@3381f70dbeb470e488e07b02e2672bafbbef0dd0 # v0.29.25
+        with:
+          version: ${{ env.AWF_VERSION }}
+      - name: Run checks inside AWF with host access to the guest daemon
+        working-directory: awf-probe
+        env:
+          AWF_IMAGE_TAG: ${{ steps.awf.outputs.image-tag }}
+        run: |
+          host_ports="12375,$(seq -s, 40000 40019)"
+          sudo -E env "PATH=${PATH}" awf --legacy-security --enable-host-access \
+            --allow-host-ports "${host_ports}" \
+            --allow-domains example.com,docker.io,docker.com,cloudflarestorage.com \
+            --image-tag "${AWF_IMAGE_TAG}" \
+            --container-workdir "${PWD}" \
+            --env DOCKER_HOST=tcp://host.docker.internal:12375 \
+            --env NO_PROXY=host.docker.internal,localhost,127.0.0.1 \
+            --env no_proxy=host.docker.internal,localhost,127.0.0.1 \
+            --env ROUTE=vm-daemon-behind-awf \
+            --env ALPINE=route-alpine:3.22 \
+            --env CHILD_PROXY=http://10.0.2.100:3128 \
+            --env "ALLOWED_PULL=${ALLOWED_PULL}" \
+            --env "DENIED_PULL=${DENIED_PULL}" \
+            -- bash ./agent-checks.sh
+      - name: Guest serial log
+        if: always()
+        working-directory: ${{ runner.temp }}
+        run: tail -60 serial.log || true

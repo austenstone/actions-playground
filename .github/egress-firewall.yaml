@@ -1,0 +1,13 @@
+mode: enforce
+allow:
+  - api.github.com
+  - release-assets.githubusercontent.com
+  - objects.githubusercontent.com
+  - tuf-repo.github.com
+  - tuf-repo-cdn.sigstore.dev
+  - ghcr.io
+  - pkg-containers.githubusercontent.com
+  - registry-1.docker.io
+  - auth.docker.io
+  - production.cloudflare.docker.com
+  - example.com

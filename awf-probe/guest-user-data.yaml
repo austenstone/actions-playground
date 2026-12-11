@@ -1,0 +1,30 @@
+#cloud-config
+write_files:
+  - path: /etc/docker/daemon.json
+    permissions: '0644'
+    content: |
+      {
+        "proxies": {
+          "http-proxy": "http://10.0.2.100:3128",
+          "https-proxy": "http://10.0.2.100:3128",
+          "no-proxy": "localhost,127.0.0.1"
+        }
+      }
+  - path: /usr/local/sbin/start-guest-docker
+    permissions: '0755'
+    content: |
+      #!/usr/bin/env bash
+      set -euo pipefail
+      exec > /dev/ttyS0 2>&1
+      sysctl -w net.ipv4.ip_local_port_range="40000 40019"
+      mkdir -p /mnt/fixture
+      mount -o ro LABEL=cidata /mnt/fixture
+      tar --extract --gzip --file /mnt/fixture/docker.tgz \
+        --no-same-owner --strip-components=1 --directory=/usr/local/bin
+      nohup dockerd --host=unix:///var/run/docker.sock --host=tcp://0.0.0.0:2375 --tls=false \
+        --data-root=/var/lib/guest-docker > /var/log/guest-docker.log 2>&1 &
+      timeout 90 bash -c 'until docker info >/dev/null 2>&1; do sleep 1; done'
+      docker load --input /mnt/fixture/images.tar
+      echo "GUEST_DOCKER_READY $(docker version --format '{{.Server.Version}}')"
+runcmd:
+  - [bash, /usr/local/sbin/start-guest-docker]
