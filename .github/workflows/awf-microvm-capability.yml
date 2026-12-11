@@ -1,0 +1,86 @@
+name: AWF microVM container capabilities
+
+on:
+  push:
+    branches: [awf-testcontainers-probe]
+    paths: [.github/workflows/awf-microvm-capability.yml]
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Install AWF
+        id: awf
+        uses: github/gh-aw-firewall@3381f70dbeb470e488e07b02e2672bafbbef0dd0 # v0.29.25
+        with:
+          version: v0.29.25
+      - name: Prepare the attested Cloud Hypervisor bundle
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_AW_AWF_VERSION: v0.29.25
+        run: |
+          set -euo pipefail
+          setup="$RUNNER_TEMP/awf-setup"
+          mkdir -p "$setup"
+          ref=8320375318b28229673a6b518c5208d774f7f30c
+          for script in kvm_access cloud_hypervisor_kvm_access cloud_hypervisor_host_preflight cloud_hypervisor_setup_bundle; do
+            gh api "repos/github/gh-aw/contents/actions/setup/sh/$script.sh?ref=$ref" \
+              --header 'Accept: application/vnd.github.raw+json' > "$setup/$script.sh"
+          done
+          bash "$setup/cloud_hypervisor_kvm_access.sh"
+          bash "$setup/cloud_hypervisor_host_preflight.sh"
+          bash "$setup/cloud_hypervisor_setup_bundle.sh"
+          sudo install -m 0755 "$(command -v awf)" /usr/local/bin/awf
+      - name: Probe stock microVM without host socket or egress changes
+        env:
+          AWF_IMAGE_TAG: ${{ steps.awf.outputs.image-tag }}
+        run: |
+          set -euo pipefail
+          sudo --preserve-env=GITHUB_WORKSPACE,RUNNER_TEMP,RUNNER_ENVIRONMENT,RUNNER_OS,RUNNER_ARCH,ImageOS,GITHUB_ACTIONS \
+            /usr/local/bin/awf --image-tag "$AWF_IMAGE_TAG" \
+            --allow-domains example.com --network-isolation \
+            --container-runtime cloud-hypervisor --cloud-hypervisor-preview \
+            --cloud-hypervisor-vcpus 1 \
+            --cloud-hypervisor-binary "$GH_AW_CLOUD_HYPERVISOR_BINARY" \
+            --cloud-hypervisor-kernel "$GH_AW_CLOUD_HYPERVISOR_KERNEL" \
+            --cloud-hypervisor-rootfs "$GH_AW_CLOUD_HYPERVISOR_ROOTFS" \
+            --cloud-hypervisor-supervisor "$GH_AW_CLOUD_HYPERVISOR_SUPERVISOR" \
+            --cloud-hypervisor-artifact-manifest "$GH_AW_CLOUD_HYPERVISOR_ARTIFACT_MANIFEST" \
+            --cloud-hypervisor-artifact-manifest-bundle "$GH_AW_CLOUD_HYPERVISOR_ARTIFACT_MANIFEST_BUNDLE" \
+            --cloud-hypervisor-artifact-release-tag "$GH_AW_CLOUD_HYPERVISOR_ARTIFACT_RELEASE_TAG" \
+            -- /bin/bash -ec '
+              echo "Guest started: $(uname -r), uid=$(id -u), gid=$(id -g)"
+              test "$(id -u)" -ne 0
+              curl -fsS --max-time 20 https://example.com >/dev/null
+              echo "Allowed destination succeeded"
+              test "$(curl -sS --max-time 20 -o /dev/null -w "%{http_code}" http://example.org)" = 403
+              echo "Non-allowlisted destination was denied"
+              test ! -S /var/run/docker.sock
+              echo "No host Docker socket"
+              for tool in docker dockerd podman newuidmap newgidmap rootlesskit unshare; do
+                if command -v "$tool"; then
+                  continue
+                fi
+                echo "$tool: missing"
+              done
+              for device in /dev/net/tun /dev/fuse; do
+                if test -c "$device"; then
+                  echo "$device: present"
+                else
+                  echo "$device: missing"
+                fi
+              done
+              if unshare --user --map-root-user true; then
+                echo "Unprivileged user namespace works"
+              else
+                echo "Unprivileged user namespace unavailable"
+              fi
+              if test -r /etc/subuid && test -r /etc/subgid; then
+                echo "Guest subordinate-ID configuration files exist"
+                wc -l /etc/subuid /etc/subgid
+              fi
+            '
